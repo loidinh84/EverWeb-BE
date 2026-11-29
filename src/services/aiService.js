@@ -4,6 +4,13 @@ import {
   WEDDING_PLANNER_SYSTEM_PROMPT,
   COMPACT_WEDDING_PLANNER_SYSTEM_PROMPT,
 } from "../prompts/weddingPlannerPrompt.js";
+import {
+  AI_TOOLS,
+  READ_ONLY_TOOLS,
+  buildToolPreview,
+  executeAiTool,
+} from "./aiToolService.js";
+import { evaluateScopeGuardrail } from "./aiGuardrail.js";
 
 /**
  * Service kết nối và xử lý yêu cầu AI với OpenAI / Groq API.
@@ -49,6 +56,9 @@ class AIService {
     model = aiConfig.openai.defaultModel,
     temperature = aiConfig.defaults.temperature,
     maxTokens = aiConfig.defaults.maxTokens,
+    tools = AI_TOOLS,
+    autoExecuteTools = false,
+    toolContext = {},
     isRetry = false,
   }) {
     const apiKey = aiConfig.openai.apiKey;
@@ -63,21 +73,19 @@ class AIService {
     }
 
     const endpoint = `${aiConfig.openai.baseUrl}/chat/completions`;
-
-    // Cắt tỉa lịch sử tin nhắn (Sliding Window) để tiết kiệm token
     const prunedMessages = this._pruneMessages(messages, isRetry ? 1 : 6);
-
-    // Định dạng messages theo chuẩn OpenAI
     const formattedMessages = [
       { role: "system", content: systemPrompt },
       ...prunedMessages,
     ];
 
+    const hasTools = Array.isArray(tools) && tools.length > 0 && !isRetry;
     const requestBody = {
       model,
       messages: formattedMessages,
       temperature,
       max_tokens: maxTokens,
+      ...(hasTools ? { tools, tool_choice: "auto" } : {}),
     };
 
     let response;
@@ -101,7 +109,24 @@ class AIService {
         data.error?.message ||
         `Lỗi AI API (Status ${response.status}): ${JSON.stringify(data)}`;
 
-      // Kiểm tra xem có phải lỗi vượt hạn mức Token Per Minute (TPM) hay Rate Limit không
+      const isToolUnsupported =
+        hasTools &&
+        response.status === 400 &&
+        /tool|function/i.test(errMsg);
+      if (isToolUnsupported) {
+        return this._callOpenAI({
+          messages,
+          systemPrompt,
+          model,
+          temperature,
+          maxTokens,
+          tools: [],
+          autoExecuteTools: false,
+          toolContext,
+          isRetry: true,
+        });
+      }
+
       const isTokenLimitError =
         response.status === 413 ||
         response.status === 429 ||
@@ -122,15 +147,133 @@ class AIService {
       throw new AppError(errMsg, response.status >= 500 ? 502 : 400);
     }
 
-    const replyText = data.choices?.[0]?.message?.content || "";
+    const choiceMsg = data.choices?.[0]?.message || {};
+    const toolCalls = Array.isArray(choiceMsg.tool_calls) ? choiceMsg.tool_calls : [];
     const usage = {
       inputTokens: data.usage?.prompt_tokens || 0,
       outputTokens: data.usage?.completion_tokens || 0,
       totalTokens: data.usage?.total_tokens || 0,
     };
 
+    if (toolCalls.length > 0) {
+      const parsedCalls = toolCalls.map((tc) => {
+        let parsedArgs = {};
+        try {
+          parsedArgs = tc.function?.arguments ? JSON.parse(tc.function.arguments) : {};
+        } catch {
+          parsedArgs = {};
+        }
+        return {
+          id: tc.id,
+          name: tc.function?.name,
+          args: parsedArgs,
+        };
+      });
+
+      const allReadOnly = parsedCalls.every((c) => READ_ONLY_TOOLS.has(c.name));
+
+      if (autoExecuteTools || allReadOnly) {
+        const toolResults = [];
+        const toolMessages = [];
+
+        for (const call of parsedCalls) {
+          try {
+            const result = await executeAiTool({
+              toolName: call.name,
+              input: call.args,
+              weddingId: toolContext.weddingId,
+              weddingSlug: toolContext.weddingSlug,
+              sessionId: toolContext.sessionId,
+              confirmedByUser: false,
+            });
+            toolResults.push({ id: call.id, name: call.name, status: "success", result });
+            toolMessages.push({
+              role: "tool",
+              tool_call_id: call.id,
+              content: JSON.stringify({ status: "success", ...result }),
+            });
+          } catch (toolErr) {
+            toolResults.push({ id: call.id, name: call.name, status: "error", error: toolErr.message });
+            toolMessages.push({
+              role: "tool",
+              tool_call_id: call.id,
+              content: JSON.stringify({ status: "error", message: toolErr.message }),
+            });
+          }
+        }
+
+        const assistantToolMsg = {
+          role: "assistant",
+          content: choiceMsg.content || "",
+          tool_calls: toolCalls,
+        };
+
+        const ctxIdx = systemPrompt.indexOf("### 5.");
+        const extraContext = ctxIdx >= 0 ? systemPrompt.slice(ctxIdx, ctxIdx + 1800) : "";
+
+        const followUpMessages = [
+          {
+            role: "system",
+            content: `${COMPACT_WEDDING_PLANNER_SYSTEM_PROMPT}\n${extraContext}\nHãy tổng hợp câu trả lời đầy đủ bằng tiếng Việt dựa trên kết quả tool và tri thức trên.`,
+          },
+          ...prunedMessages.slice(-2),
+          assistantToolMsg,
+          ...toolMessages,
+        ];
+
+        const followUpRes = await fetch(endpoint, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${apiKey}`,
+          },
+          body: JSON.stringify({
+            model,
+            messages: followUpMessages,
+            ...(hasTools ? { tools, tool_choice: "none" } : {}),
+            temperature,
+            max_tokens: Math.min(maxTokens, 700),
+          }),
+        });
+        const followUpData = await followUpRes.json().catch(() => ({}));
+        if (!followUpRes.ok) {
+          console.warn("[AIService] Follow-up tool response warning:", followUpData?.error?.message || followUpRes.status);
+        }
+        const finalReply =
+          followUpData?.choices?.[0]?.message?.content ||
+          toolResults.find((r) => r.status === "success")?.result?.detail ||
+          "Đã ghi nhận phản hồi RSVP của bạn.";
+
+        return {
+          reply: finalReply,
+          provider: "openai",
+          model,
+          usage,
+          toolCalls: parsedCalls,
+          toolResults,
+        };
+      }
+
+      const pendingToolCalls = parsedCalls
+        .map((c) => buildToolPreview(c.name, c.args, c.id))
+        .filter(Boolean);
+
+      const fallbackConfirmText =
+        pendingToolCalls[0]?.summary
+          ? `Mình đã ghi nhận thông tin xác nhận tham dự của bạn (${pendingToolCalls[0].summary}). Vui lòng kiểm tra lại và bấm **Xác nhận thực hiện** bên dưới để lưu chính thức nhé.`
+          : "Mình đã chuẩn bị thao tác xác nhận tham dự. Bạn hãy bấm **Xác nhận thực hiện** bên dưới nhé.";
+
+      return {
+        reply: (choiceMsg.content || "").trim() || fallbackConfirmText,
+        provider: "openai",
+        model,
+        usage,
+        pendingToolCalls,
+      };
+    }
+
     return {
-      reply: replyText,
+      reply: choiceMsg.content || "",
       provider: "openai",
       model,
       usage,
@@ -206,9 +349,27 @@ class AIService {
     model = aiConfig.openai.defaultModel,
     temperature = aiConfig.defaults.temperature,
     maxTokens = aiConfig.defaults.maxTokens,
+    tools = AI_TOOLS,
+    autoExecuteTools = false,
+    toolContext = {},
+    mode = "owner",
   } = {}) {
     if (!Array.isArray(messages) || messages.length === 0) {
       throw new AppError("Danh sách tin nhắn (messages) không được để trống", 400);
+    }
+
+    const lastUserMsg =
+      [...messages].reverse().find((m) => m.role === "user")?.content || "";
+    const guardrail = evaluateScopeGuardrail(lastUserMsg, { mode });
+    if (!guardrail.allowed) {
+      return {
+        reply: guardrail.refusal,
+        provider: "guardrail",
+        model: "everweb-scope-guard",
+        outOfScope: true,
+        guardrailReason: guardrail.reason,
+        usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+      };
     }
 
     return this._callOpenAI({
@@ -217,6 +378,9 @@ class AIService {
       model,
       temperature,
       maxTokens,
+      tools,
+      autoExecuteTools,
+      toolContext,
     });
   }
 
