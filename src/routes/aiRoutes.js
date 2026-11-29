@@ -1,11 +1,18 @@
 import express from "express";
 import aiController from "../controllers/aiController.js";
-import { optionalAuthenticate } from "../middlewares/authMiddleware.js";
+import {
+  authenticate,
+  authorize,
+  optionalAuthenticate,
+} from "../middlewares/authMiddleware.js";
 
 const router = express.Router();
 
 // [POST] /api/ai/chat - Chat tự do (quick chat / multi-turn)
 router.post("/chat", aiController.chat);
+
+// [POST] /api/ai/tools/execute - Thực thi AI Tool sau khi người dùng xác nhận
+router.post("/tools/execute", optionalAuthenticate, aiController.executeTool);
 
 // [POST] /api/ai/session-chat - Chat theo phiên có lưu lịch sử vào CSDL
 router.post("/session-chat", optionalAuthenticate, aiController.sessionChat);
@@ -27,6 +34,23 @@ router.delete("/sessions", optionalAuthenticate, aiController.clearAllSessions);
 
 // [GET] /api/ai/prompt - Xem nội dung System Prompt Trợ lý Kế hoạch Cưới
 router.get("/prompt", aiController.getSystemPrompt);
+
+// --- NHÓM API HUẤN LUYỆN AI (ADMIN ONLY) ---
+router.get("/training/prompts", authenticate, authorize("admin"), aiController.listPrompts);
+router.post("/training/prompts", authenticate, authorize("admin"), aiController.createPrompt);
+router.patch(
+  "/training/prompts/:id/activate",
+  authenticate,
+  authorize("admin"),
+  aiController.activatePrompt
+);
+
+router.get("/training/knowledge", authenticate, authorize("admin"), aiController.listKnowledge);
+router.post("/training/knowledge", authenticate, authorize("admin"), aiController.createKnowledge);
+router.patch("/training/knowledge/:id", authenticate, authorize("admin"), aiController.updateKnowledge);
+router.delete("/training/knowledge/:id", authenticate, authorize("admin"), aiController.deleteKnowledge);
+router.post("/training/search", authenticate, authorize("admin"), aiController.searchKnowledge);
+router.get("/training/export-jsonl", authenticate, authorize("admin"), aiController.exportDataset);
 
 export default router;
 

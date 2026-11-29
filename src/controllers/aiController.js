@@ -6,12 +6,73 @@ import {
   sessionChatRequestSchema,
   createSessionSchema,
   sessionQuerySchema,
+  executeToolSchema,
+  createPromptVersionSchema,
+  knowledgeDocSchema,
 } from "../dtos/aiDto.js";
 import {
   WEDDING_PLANNER_SYSTEM_PROMPT,
   buildWeddingPlannerPrompt,
+  buildGuestConciergePrompt,
 } from "../prompts/weddingPlannerPrompt.js";
+import { AI_TOOLS, executeAiTool } from "../services/aiToolService.js";
+import {
+  activatePromptVersion,
+  createKnowledgeDoc,
+  createPromptVersion,
+  deleteKnowledgeDoc,
+  exportTrainingDatasetJsonl,
+  getActiveTrainedPrompt,
+  listKnowledgeDocs,
+  listPromptVersions,
+  retrieveRelevantKnowledge,
+  updateKnowledgeDoc,
+} from "../services/aiTrainingService.js";
 import AppError from "../utils/AppError.js";
+
+/**
+ * Ghép System Prompt hoàn chỉnh gồm: Prompt nền + Prompt Admin đã train (DB) + RAG Tri thức + Ngữ cảnh đám cưới.
+ */
+async function composeTrainedSystemPrompt({ wedding, weddingSlug, mode = "owner", userQuery = "" }) {
+  const safeMode = mode === "guest" ? "guest" : "owner";
+  const [trainedPrompt, knowledgeDocs] = await Promise.all([
+    getActiveTrainedPrompt(safeMode),
+    retrieveRelevantKnowledge(userQuery, safeMode, 3).catch(() => []),
+  ]);
+
+  const commonContext = {
+    groomName: wedding?.groom_name,
+    brideName: wedding?.bride_name,
+    weddingDate: wedding?.wedding_date
+      ? new Date(wedding.wedding_date).toLocaleDateString("vi-VN")
+      : null,
+    totalBudget: wedding?.total_budget,
+    venueName: wedding?.venue_name,
+    venueAddress: wedding?.venue_address,
+    guestCount: wedding?._count?.guests,
+    trainedPromptContent: trainedPrompt?.content || "",
+    trainedPromptVersion: trainedPrompt?.version || null,
+    knowledgeDocs,
+  };
+
+  if (safeMode === "guest") {
+    return {
+      systemPrompt: buildGuestConciergePrompt({
+        ...commonContext,
+        coupleTitle: wedding?.title,
+        slug: wedding?.slug || weddingSlug,
+      }),
+      trainedPrompt,
+      knowledgeDocs,
+    };
+  }
+
+  return {
+    systemPrompt: buildWeddingPlannerPrompt(commonContext),
+    trainedPrompt,
+    knowledgeDocs,
+  };
+}
 
 /**
  * Tìm hoặc lấy đám cưới hợp lệ để gắn phiên trò chuyện.
@@ -57,6 +118,10 @@ const aiController = {
         provider,
         model,
         weddingId,
+        weddingSlug,
+        mode,
+        enableTools = true,
+        autoExecuteTools = false,
         temperature,
         maxTokens,
       } = validatedData;
@@ -67,30 +132,32 @@ const aiController = {
         messages = [{ role: "user", content: message }];
       }
 
-      // Xây dựng System Prompt (nhúng ngữ cảnh đám cưới nếu có weddingId)
-      let systemPrompt = WEDDING_PLANNER_SYSTEM_PROMPT;
-      if (weddingId) {
-        try {
-          const wedding = await weddingRepository.findById(weddingId);
-          if (wedding) {
-            systemPrompt = buildWeddingPlannerPrompt({
-              groomName: wedding.groom_name,
-              brideName: wedding.bride_name,
-              weddingDate: wedding.wedding_date
-                ? new Date(wedding.wedding_date).toLocaleDateString("vi-VN")
-                : null,
-              totalBudget: wedding.total_budget,
-              venueName: wedding.venue_name,
-              venueAddress: wedding.venue_address,
-              guestCount: wedding._count?.guests,
-            });
-          }
-        } catch (dbErr) {
-          console.warn("Không thể lấy thông tin đám cưới từ DB, sử dụng prompt mặc định:", dbErr.message);
+      // Tìm hồ sơ đám cưới theo weddingId hoặc weddingSlug để nhúng ngữ cảnh & nối tool RSVP
+      let wedding = null;
+      try {
+        if (weddingId) {
+          wedding = await weddingRepository.findById(weddingId);
+        } else if (weddingSlug) {
+          wedding = await prisma.weddings.findFirst({
+            where: { slug: weddingSlug },
+          });
         }
+      } catch (dbErr) {
+        console.warn("Không thể lấy thông tin đám cưới từ DB, sử dụng prompt mặc định:", dbErr.message);
       }
 
-      // Gọi AI Service
+      const lastUserText =
+        [...messages].reverse().find((m) => m.role === "user")?.content || "";
+
+      const { systemPrompt, knowledgeDocs, trainedPrompt } =
+        await composeTrainedSystemPrompt({
+          wedding,
+          weddingSlug,
+          mode: mode || "owner",
+          userQuery: lastUserText,
+        });
+
+      // Gọi AI Service (kèm Function Tools, RAG tri thức & Giới hạn phạm vi)
       const result = await aiService.generateChatResponse({
         messages,
         systemPrompt,
@@ -98,12 +165,23 @@ const aiController = {
         model,
         temperature,
         maxTokens,
+        tools: enableTools ? AI_TOOLS : [],
+        autoExecuteTools,
+        mode: mode || "owner",
+        toolContext: {
+          weddingId: wedding?.id || weddingId,
+          weddingSlug: wedding?.slug || weddingSlug,
+        },
       });
 
       res.status(200).json({
         status: "success",
         message: "Phản hồi thành công từ Trợ lý Kế hoạch Cưới",
-        data: result,
+        data: {
+          ...result,
+          ragUsedCount: knowledgeDocs.length,
+          promptVersion: trainedPrompt?.version || 0,
+        },
       });
     } catch (err) {
       next(err);
@@ -167,28 +245,26 @@ const aiController = {
       // Thêm câu hỏi mới của user
       historyMessages.push({ role: "user", content: message });
 
-      // 4. Nhúng ngữ cảnh đám cưới vào prompt
-      let systemPrompt = WEDDING_PLANNER_SYSTEM_PROMPT;
-      if (wedding) {
-        systemPrompt = buildWeddingPlannerPrompt({
-          groomName: wedding.groom_name,
-          brideName: wedding.bride_name,
-          weddingDate: wedding.wedding_date
-            ? new Date(wedding.wedding_date).toLocaleDateString("vi-VN")
-            : null,
-          totalBudget: wedding.total_budget,
-          venueName: wedding.venue_name,
-          venueAddress: wedding.venue_address,
-          guestCount: wedding._count?.guests,
-        });
-      }
+      // 4. Nhúng ngữ cảnh đám cưới + Prompt DB + RAG Tri thức vào prompt
+      const { systemPrompt } = await composeTrainedSystemPrompt({
+        wedding,
+        mode: session.mode || (userId ? "owner" : "guest"),
+        userQuery: message,
+      });
 
-      // 5. Gọi AI Service (đã tích hợp sliding window và auto-recovery)
+      // 5. Gọi AI Service (đã tích hợp sliding window, tool calling, guardrail và auto-recovery)
       const aiResult = await aiService.generateChatResponse({
         messages: historyMessages,
         systemPrompt,
         provider,
         model,
+        tools: AI_TOOLS,
+        mode: session.mode || (userId ? "owner" : "guest"),
+        toolContext: {
+          weddingId: effectiveWeddingId,
+          weddingSlug: wedding?.slug,
+          sessionId: session.id,
+        },
       });
 
       // 6. Lưu tin nhắn của user & assistant vào CSDL trong Transaction
@@ -484,6 +560,130 @@ const aiController = {
         status: "success",
         data: { prompt },
       });
+    } catch (err) {
+      next(err);
+    }
+  },
+
+  /**
+   * [POST] /api/ai/tools/execute
+   * Thực thi trực tiếp AI Tool (VD: submit_guest_rsvp) sau khi người dùng xác nhận trong chat
+   */
+  async executeTool(req, res, next) {
+    try {
+      const validated = executeToolSchema.parse(req.body);
+      const data = await executeAiTool(validated);
+      res.status(200).json({
+        status: "success",
+        message: "Đã thực thi AI Tool thành công",
+        data,
+      });
+    } catch (err) {
+      next(err);
+    }
+  },
+
+  async listPrompts(req, res, next) {
+    try {
+      const data = await listPromptVersions(req.query.mode);
+      res.status(200).json({ status: "success", data });
+    } catch (err) {
+      next(err);
+    }
+  },
+
+  async createPrompt(req, res, next) {
+    try {
+      const parsed = createPromptVersionSchema.parse(req.body);
+      const data = await createPromptVersion({ ...parsed, userId: req.user?.id });
+      res.status(201).json({
+        status: "success",
+        message: `Đã lưu phiên bản huấn luyện v${data.version} (${data.mode}).`,
+        data,
+      });
+    } catch (err) {
+      next(err);
+    }
+  },
+
+  async activatePrompt(req, res, next) {
+    try {
+      const data = await activatePromptVersion(req.params.id);
+      res.status(200).json({
+        status: "success",
+        message: `Đã kích hoạt prompt v${data.version} (${data.mode}).`,
+        data,
+      });
+    } catch (err) {
+      next(err);
+    }
+  },
+
+  async listKnowledge(req, res, next) {
+    try {
+      const data = await listKnowledgeDocs();
+      res.status(200).json({ status: "success", data });
+    } catch (err) {
+      next(err);
+    }
+  },
+
+  async createKnowledge(req, res, next) {
+    try {
+      const parsed = knowledgeDocSchema.parse(req.body);
+      const data = await createKnowledgeDoc({ ...parsed, userId: req.user?.id });
+      res.status(201).json({
+        status: "success",
+        message: "Đã nạp tri thức mới cho AI.",
+        data,
+      });
+    } catch (err) {
+      next(err);
+    }
+  },
+
+  async updateKnowledge(req, res, next) {
+    try {
+      const parsed = knowledgeDocSchema.partial().parse(req.body);
+      const data = await updateKnowledgeDoc(req.params.id, parsed);
+      res.status(200).json({
+        status: "success",
+        message: "Đã cập nhật tri thức.",
+        data,
+      });
+    } catch (err) {
+      next(err);
+    }
+  },
+
+  async deleteKnowledge(req, res, next) {
+    try {
+      const data = await deleteKnowledgeDoc(req.params.id);
+      res.status(200).json({
+        status: "success",
+        message: "Đã xóa tài liệu tri thức.",
+        data,
+      });
+    } catch (err) {
+      next(err);
+    }
+  },
+
+  async searchKnowledge(req, res, next) {
+    try {
+      const query = String(req.body?.query || "");
+      const mode = req.body?.mode === "guest" ? "guest" : "owner";
+      const data = await retrieveRelevantKnowledge(query, mode, 5);
+      res.status(200).json({ status: "success", data });
+    } catch (err) {
+      next(err);
+    }
+  },
+
+  async exportDataset(req, res, next) {
+    try {
+      const data = await exportTrainingDatasetJsonl();
+      res.status(200).json({ status: "success", data });
     } catch (err) {
       next(err);
     }
