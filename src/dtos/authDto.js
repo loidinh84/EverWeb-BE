@@ -25,5 +25,13 @@ export const forgotPasswordSchema = z.object({
 
 export const resetPasswordSchema = z.object({
   token: z.string().min(1, "Vui lòng đăng nhập!"),
-  newPassword: z.string().min(6, "Mật khẩu mới còn yế, bạn nên đặt mạnh hơn!"),
+  newPassword: z.string().min(6, "Mật khẩu mới còn yếu, bạn nên đặt mạnh hơn!"),
+});
+
+export const updateProfileSchema = z.object({
+  full_name: z.string().trim().min(2, "Họ và tên phải có ít nhất 2 ký tự!").max(255),
+});
+
+export const deleteAccountSchema = z.object({
+  password: z.string().min(1, "Vui lòng nhập mật khẩu để xác nhận xóa tài khoản!"),
 });

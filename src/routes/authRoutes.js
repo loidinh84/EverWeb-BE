@@ -12,6 +12,8 @@ router.post("/reset-password", authController.resetPassword);
 
 // Các route bắt buộc phải đăng nhập
 router.get("/me", authenticate, authController.getMe);
+router.patch("/me", authenticate, authController.updateProfile);
+router.delete("/me", authenticate, authController.deleteAccount);
 router.patch("/change-password", authenticate, authController.changePassword);
 
 // Route mẫu kiểm tra Phân quyền

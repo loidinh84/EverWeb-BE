@@ -30,10 +30,29 @@ export async function getPublicWeddingSite(slug) {
     LIMIT 1
   `;
   const row = rows[0] || {};
+  const rawWeb = { ...DEFAULT_FEATURE_DATA.website_config, ...(row.website_config || {}) };
+  const rawRsvp = { ...DEFAULT_FEATURE_DATA.rsvp_config, ...(row.rsvp_config || {}) };
+
+  const hasEventPassword = Boolean(String(rawWeb.eventPassword || "").trim());
+  const hasRsvpPassword = Boolean(String(rawRsvp.rsvpPassword || rawWeb.eventPassword || "").trim());
+
+  // Never expose plaintext passwords in public responses
+  const safeWeb = {
+    ...rawWeb,
+    eventPassword: "",
+    hasEventPassword,
+  };
+  const safeRsvp = {
+    ...rawRsvp,
+    rsvpPassword: "",
+    hasRsvpPassword,
+    answers: [],
+  };
+
   const features = {
-    website_config: { ...DEFAULT_FEATURE_DATA.website_config, ...(row.website_config || {}) },
+    website_config: safeWeb,
     collect_contacts: { ...DEFAULT_FEATURE_DATA.collect_contacts, ...(row.collect_contacts || {}) },
-    rsvp_config: { ...DEFAULT_FEATURE_DATA.rsvp_config, ...(row.rsvp_config || {}) },
+    rsvp_config: safeRsvp,
     travel_config: { ...DEFAULT_FEATURE_DATA.travel_config, ...(row.travel_config || {}) },
     stationery_config: { ...DEFAULT_FEATURE_DATA.stationery_config, ...(row.stationery_config || {}) },
     registry_config: { ...DEFAULT_FEATURE_DATA.registry_config, ...(row.registry_config || {}) },
@@ -45,6 +64,32 @@ export async function getPublicWeddingSite(slug) {
   };
 }
 
+export async function verifyPublicSitePassword(slug, password = "") {
+  const wedding = await prisma.weddings.findFirst({
+    where: { slug },
+    select: { id: true, slug: true },
+  });
+  if (!wedding) {
+    throw new AppError("Không tìm thấy trang đám cưới", 404);
+  }
+
+  const rows = await prisma.$queryRaw`
+    SELECT website_config, rsvp_config
+    FROM wedding_feature_configs
+    WHERE wedding_id = ${wedding.id}::uuid
+    LIMIT 1
+  `;
+  const row = rows[0] || {};
+  const expected = String(row.website_config?.eventPassword || row.rsvp_config?.rsvpPassword || "").trim();
+  if (!expected) {
+    return { verified: true };
+  }
+  if (String(password || "").trim() !== expected) {
+    throw new AppError("Mật khẩu sự kiện không chính xác.", 401);
+  }
+  return { verified: true };
+}
+
 export async function submitPublicRsvp(slug, payload = {}) {
   const wedding = await prisma.weddings.findFirst({
     where: { slug },
@@ -54,12 +99,41 @@ export async function submitPublicRsvp(slug, payload = {}) {
     throw new AppError("Không tìm thấy hồ sơ đám cưới", 404);
   }
 
+  const configRows = await prisma.$queryRaw`
+    SELECT website_config, rsvp_config
+    FROM wedding_feature_configs
+    WHERE wedding_id = ${wedding.id}::uuid
+    LIMIT 1
+  `;
+  const cfgRow = configRows[0] || {};
+  const webCfg = { ...DEFAULT_FEATURE_DATA.website_config, ...(cfgRow.website_config || {}) };
+  const rsvpCfg = { ...DEFAULT_FEATURE_DATA.rsvp_config, ...(cfgRow.rsvp_config || {}) };
+
+  if (rsvpCfg.isRsvpOpen === false) {
+    throw new AppError("Cổng xác nhận tham dự (RSVP) hiện đang đóng.", 403);
+  }
+
+  if (rsvpCfg.hasDeadline && rsvpCfg.rsvpDeadline) {
+    const deadlineEnd = new Date(`${String(rsvpCfg.rsvpDeadline).slice(0, 10)}T23:59:59`);
+    if (!Number.isNaN(deadlineEnd.getTime()) && Date.now() > deadlineEnd.getTime()) {
+      throw new AppError("Đã quá hạn xác nhận tham dự (RSVP) cho sự kiện này.", 403);
+    }
+  }
+
+  if (rsvpCfg.requirePassword) {
+    const expectedPwd = String(rsvpCfg.rsvpPassword || webCfg.eventPassword || "").trim();
+    if (expectedPwd && String(payload.password || "").trim() !== expectedPwd) {
+      throw new AppError("Mật khẩu sự kiện không chính xác.", 401);
+    }
+  }
+
   const guestName = String(payload.guestName || payload.name || "").trim();
   const email = String(payload.email || "").trim();
   const phone = String(payload.phone || "").trim();
   const attending = payload.status !== "declined" && payload.attending !== false;
   const rsvpStatus = attending ? "attending" : "declined";
-  const companions = Math.max(0, Number(payload.companions) || 0);
+  const companions =
+    rsvpCfg.allowPlusOne === false ? 0 : Math.max(0, Number(payload.companions) || 0);
   const meal = String(payload.meal || "").trim();
   const allergy = String(payload.allergy || "").trim();
   const note = String(payload.note || payload.wishes || "").trim();
@@ -86,6 +160,13 @@ export async function submitPublicRsvp(slug, payload = {}) {
         full_name: { equals: guestName, mode: "insensitive" },
       },
     });
+  }
+
+  if (rsvpCfg.restrictToGuestList && !existingGuest) {
+    throw new AppError(
+      "Sự kiện này chỉ nhận phản hồi từ khách mời có tên trong danh sách. Vui lòng kiểm tra lại họ tên chính xác.",
+      403
+    );
   }
 
   const dietaryNote = [meal, allergy].filter(Boolean).join(" · ") || null;
