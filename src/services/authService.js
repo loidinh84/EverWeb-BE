@@ -107,6 +107,31 @@ const authService = {
 
     return { message: "Đã cập nhật mật khẩu thành công!" };
   },
+
+  async updateProfile(userId, { full_name }) {
+    const existing = await userRepository.findById(userId);
+    if (!existing) {
+      throw new AppError("Tài khoản không tồn tại!", 404);
+    }
+    const updatedUser = await userRepository.updateProfile(userId, {
+      full_name: full_name.trim(),
+    });
+    return { user: updatedUser, message: "Cập nhật thông tin tài khoản thành công!" };
+  },
+
+  async deleteAccount(userId, { password }) {
+    const existing = await userRepository.findById(userId);
+    if (!existing) {
+      throw new AppError("Tài khoản không tồn tại!", 404);
+    }
+    const fullUser = await userRepository.findByEmail(existing.email);
+    const isMatch = await bcrypt.compare(password, fullUser.password_hash);
+    if (!isMatch) {
+      throw new AppError("Mật khẩu xác nhận không chính xác!", 400);
+    }
+    await userRepository.deactivateAccount(userId);
+    return { message: "Tài khoản của bạn đã được vô hiệu hóa thành công." };
+  },
 };
 
 export default authService;

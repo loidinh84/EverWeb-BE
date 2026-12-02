@@ -3,6 +3,7 @@ import weddingFeatureService from "../services/weddingFeatureService.js";
 import {
   getPublicWeddingSite as getPublicWeddingSiteService,
   submitPublicRsvp as submitPublicRsvpService,
+  verifyPublicSitePassword as verifyPublicSitePasswordService,
 } from "../services/publicWeddingService.js";
 
 const weddingController = {
@@ -213,6 +214,21 @@ const weddingController = {
   async getPublicWeddingSite(req, res, next) {
     try {
       const data = await getPublicWeddingSiteService(req.params.slug);
+      res.status(200).json({
+        status: "success",
+        data,
+      });
+    } catch (err) {
+      next(err);
+    }
+  },
+
+  async verifyPublicSitePassword(req, res, next) {
+    try {
+      const data = await verifyPublicSitePasswordService(
+        req.params.slug,
+        req.body?.password
+      );
       res.status(200).json({
         status: "success",
         data,

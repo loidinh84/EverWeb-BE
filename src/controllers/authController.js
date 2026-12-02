@@ -5,6 +5,8 @@ import {
   changePasswordSchema,
   forgotPasswordSchema,
   resetPasswordSchema,
+  updateProfileSchema,
+  deleteAccountSchema,
 } from "../dtos/authDto.js";
 
 const authController = {
@@ -95,6 +97,35 @@ const authController = {
       res.status(200).json({
         status: "success",
         data: { user: req.user },
+      });
+    } catch (err) {
+      next(err);
+    }
+  },
+
+  // [PATCH] /api/auth/me
+  async updateProfile(req, res, next) {
+    try {
+      const validatedData = updateProfileSchema.parse(req.body);
+      const result = await authService.updateProfile(req.user.id, validatedData);
+      res.status(200).json({
+        status: "success",
+        message: result.message,
+        data: { user: result.user },
+      });
+    } catch (err) {
+      next(err);
+    }
+  },
+
+  // [DELETE] /api/auth/me
+  async deleteAccount(req, res, next) {
+    try {
+      const validatedData = deleteAccountSchema.parse(req.body);
+      const result = await authService.deleteAccount(req.user.id, validatedData);
+      res.status(200).json({
+        status: "success",
+        message: result.message,
       });
     } catch (err) {
       next(err);
