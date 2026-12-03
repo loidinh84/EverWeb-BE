@@ -26,6 +26,13 @@ function normalizeError(err) {
     return new AppError("Invalid JSON payload", 400);
   }
 
+  if (err.name === "ZodError") {
+    const issues = Array.isArray(err.issues) ? err.issues : [];
+    const message =
+      issues[0]?.message || err.message || "Dữ liệu đầu vào không hợp lệ";
+    return new AppError(message, 400, issues.length > 0 ? issues : null);
+  }
+
   if (err.name === "ValidationError") {
     return new AppError(
       err.message || "Validation failed",

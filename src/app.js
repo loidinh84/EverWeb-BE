@@ -8,6 +8,7 @@ import weddingRoutes from "./routes/weddingRoutes.js";
 import feedbackRoutes from "./routes/feedbackRoutes.js";
 import subscriptionRoutes from "./routes/subscriptionRoutes.js";
 import giftRoutes from "./routes/giftRoutes.js";
+import adminRoutes from "./routes/adminRoutes.js";
 import uploadRoutes from "./routes/upload.routes.js";
 import requestLogger from "./middlewares/loggerMiddleware.js";
 import {
@@ -28,6 +29,7 @@ app.use("/api/weddings", weddingRoutes);
 app.use("/api/feedbacks", feedbackRoutes);
 app.use("/api/subscriptions", subscriptionRoutes);
 app.use("/api/gifts", giftRoutes);
+app.use("/api/admin", adminRoutes);
 
 app.get("/api/health", async (req, res) => {
   try {
