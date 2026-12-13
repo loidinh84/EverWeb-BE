@@ -146,6 +146,7 @@ model expenses {
   paid_amount       Decimal           @default(0) @db.Decimal(15, 0)
   due_date          DateTime?         @db.Date
   payment_status    String            @default("unpaid") @db.VarChar(20)
+  note              String?
   budget_categories budget_categories @relation(fields: [category_id], references: [id], onUpdate: NoAction)
   vendors           vendors?          @relation(fields: [vendor_id], references: [id], onUpdate: NoAction)
   weddings          weddings          @relation(fields: [wedding_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
