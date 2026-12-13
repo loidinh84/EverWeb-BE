@@ -7,7 +7,8 @@
   "scripts": {
     "dev": "nodemon src/server.js",
     "start": "node src/server.js",
-    "ai": "node run-ai.js"
+    "ai": "node run-ai.js",
+    "test": "node --env-file=.env --test tests/*.test.js"
   },
   "keywords": [],
   "author": "",

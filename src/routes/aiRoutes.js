@@ -1,5 +1,7 @@
 import express from "express";
 import aiController from "../controllers/aiController.js";
+import adminService from "../services/adminService.js";
+import AppError from "../utils/AppError.js";
 import {
   authenticate,
   authorize,
@@ -8,14 +10,31 @@ import {
 
 const router = express.Router();
 
+const requireAiEnabled = async (req, res, next) => {
+  try {
+    const enabled = await adminService.isAiChatbotEnabled();
+    if (!enabled) {
+      return next(
+        new AppError(
+          "Trợ lý AI đang tạm bảo trì theo cấu hình Quản trị viên. Vui lòng thử lại sau.",
+          503
+        )
+      );
+    }
+    next();
+  } catch (err) {
+    next(err);
+  }
+};
+
 // [POST] /api/ai/chat - Chat tự do (quick chat / multi-turn)
-router.post("/chat", aiController.chat);
+router.post("/chat", requireAiEnabled, aiController.chat);
 
 // [POST] /api/ai/tools/execute - Thực thi AI Tool sau khi người dùng xác nhận
 router.post("/tools/execute", optionalAuthenticate, aiController.executeTool);
 
 // [POST] /api/ai/session-chat - Chat theo phiên có lưu lịch sử vào CSDL
-router.post("/session-chat", optionalAuthenticate, aiController.sessionChat);
+router.post("/session-chat", requireAiEnabled, optionalAuthenticate, aiController.sessionChat);
 
 // [GET] /api/ai/sessions - Lấy danh sách các phiên trò chuyện (lịch sử)
 router.get("/sessions", optionalAuthenticate, aiController.getSessions);
